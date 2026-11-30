@@ -27,6 +27,7 @@ import qt
 import SimpleITK as sitk  # noqa: N813
 import sitkUtils
 import slicer
+from KonfAILib.logic.mrml import terminology_table
 from KonfAILib.logic.servers import RemoteServer
 from KonfAILib.widgets import helpers, io_selectors
 from KonfAILib.widgets.chip_selector import ChipSelector
@@ -1254,6 +1255,9 @@ class KonfAIAppInferencePanel(KonfAIAppPanel):
                     else:
                         random.seed(label_value)
                         segment.SetColor(random.random(), random.random(), random.random())
+                # In the scene from now on: Slicer's own export numbers the segments in their order unless it is told
+                # to "Use color table values", with this table of the app's label values.
+                terminology_table(app)
             else:
                 # Populate the node with the first channel of the prediction data
                 slicer.util.updateVolumeFromArray(node, data[0])
