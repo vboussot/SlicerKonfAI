@@ -24,7 +24,7 @@ import numpy as np
 import SimpleITK as sitk  # noqa: N813
 import slicer
 import vtk
-from KonfAILib.logic.mrml import has_node_content
+from KonfAILib.logic.mrml import has_node_content, labelmap_of
 from KonfAILib.logic.servers import RemoteServer
 from KonfAILib.widgets import io_selectors
 from KonfAILib.widgets.metrics_panel import KonfAIMetricsPanel
@@ -62,6 +62,7 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
 
     def __init__(self, template: "KonfAIAppTemplateWidget") -> None:
         super().__init__(template, "KonfAIAppQA")
+        self._exported: dict[str, object] = {}  # the label maps of the segmentations a run was given: _volume
 
         # Attach metrics panels in both QA contexts: reference-based and reference-free
         self.evaluation_panel = KonfAIMetricsPanel()
@@ -143,17 +144,19 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
         self.ui.qaTabWidget.setTabEnabled(1, has_uncertainty)
 
         self._rebuild_evaluation_tabs(app)
-        self.inspect.on_app_changed(app)
+        # Scout inspects a segmentation, a registration or a synthesis: the app says which it is
+        self.ui.qaTabWidget.setTabEnabled(self.ui.qaTabWidget.indexOf(self.inspect), self.inspect.on_app_changed(app))
         tabs = app.get_uncertainties_inputs()
         self._uncertainty_input_selectors = self._fill_tabs(self._uncertainty_tabs, tabs, "Unc")
         self._uncertainty_tabs.setVisible(bool(tabs))
         # The selectors' signals fired while the previous app's were still in place: check Run on the new ones.
         self.template.update_gui_from_parameter_node()
 
-    def _fill_tabs(self, tab_widget, tabs: dict, prefix: str) -> dict:
+    def _fill_tabs(self, tab_widget, tabs: dict, prefix: str, segments: tuple[str, ...] = ("SEGMENTATION",)) -> dict:
         """One tab of ``tab_widget`` per config of ``tabs`` ({EvaluationKey: entries}), a node selector per entry,
-        each selection kept under ``{prefix}/{config file}/{entry}``. Returns {EvaluationKey: {entry: (required,
-        selector)}} in the manifest order."""
+        each selection kept under ``{prefix}/{config file}/{entry}``. An entry of the types ``segments`` takes a
+        segmentation node too (``_volume`` writes it). Returns {EvaluationKey: {entry: (required, selector)}} in the
+        manifest order."""
         # QTabWidget.clear() does not destroy the pages: delete them explicitly
         # so their qMRMLNodeComboBox children stop observing the scene.
         for i in range(tab_widget.count):
@@ -166,7 +169,7 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
             root.setContentsMargins(12, 12, 12, 12)
             form = QFormLayout()
             form.setContentsMargins(0, 0, 0, 0)
-            selectors = io_selectors.add_inputs_on_layout(form, entries)
+            selectors = io_selectors.add_inputs_on_layout(form, entries, segments)
             if not entries:
                 form.addRow(QLabel("No reference: the run's output alone."))
             root.addLayout(form)
@@ -194,9 +197,18 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
         # The positional CLI routing needs an input entry per evaluation (a measure of the
         # prediction alone, a field's Jacobian, has no reference); otherwise keep the static fallback.
         dynamic = bool(evaluations_inputs) and all(evaluations_inputs.values())
+        # A segmentation app's result and its reference are label maps, whatever type its evaluation declares: the
+        # result is taken as the scene holds it, a segmentation node.
+        segmenting = (app.get_task() or "").lower() == "segmentation"
         self._evaluation_input_selectors = self._fill_tabs(
-            self._evaluation_tabs, evaluations_inputs if dynamic else {}, "Eval"
+            self._evaluation_tabs,
+            evaluations_inputs if dynamic else {},
+            "Eval",
+            ("SEGMENTATION", "VOLUME") if segmenting else ("SEGMENTATION",),
         )
+        volumes = ["vtkMRMLScalarVolumeNode", "vtkMRMLLabelMapVolumeNode"]
+        for selector in (self.ui.inputVolumeEvaluationSelector, self.ui.referenceVolumeSelector):
+            selector.nodeTypes = volumes + (["vtkMRMLSegmentationNode"] if segmenting else [])
         self._evaluation_tabs.setVisible(dynamic)
         for widget in (
             self.ui.label_outputVolume,
@@ -322,8 +334,17 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
 
         Ensures that button enabling/disabling is consistent with the current tab.
         """
-        if self.ui.qaTabWidget.currentWidget().name == "inspectTab":
+        inspecting = self.ui.qaTabWidget.currentWidget().name == "inspectTab"
+        if inspecting:
             self.inspect.prefill()
+        # the run a volume came from (its app, ensemble, TTA) is what an evaluation reads, not an inspection
+        for frame in (
+            self.ui.appSummaryFrame,
+            self.ui.ensembleSummaryFrame,
+            self.ui.ttaSummaryFrame,
+            self.ui.mcSummaryFrame,
+        ):
+            frame.setVisible(not inspecting)
         self.template.update_gui_from_parameter_node()
 
     def on_run_evaluation_button(self) -> None:
@@ -338,6 +359,21 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
             self.on_run_button(self.inspect.run)
         else:
             self.on_run_button(self.uncertainty)
+
+    def _volume(self, node):
+        """``node`` as the volume konfai-apps reads: a segmentation as a label map of the app's label values
+        (``labelmap_of``), kept until ``_drop_exported``; any other node, or none, as it is."""
+        if node is None or not node.IsA("vtkMRMLSegmentationNode"):
+            return node
+        if node.GetID() not in self._exported:
+            self._exported[node.GetID()] = labelmap_of(node, self.template.ui.appComboBox.currentData)
+        return self._exported[node.GetID()]
+
+    def _drop_exported(self) -> None:
+        """The label maps ``_volume`` made, once the run has its files."""
+        for labelmap in self._exported.values():
+            slicer.mrmlScene.RemoveNode(labelmap)
+        self._exported = {}
 
     def _write_volume(self, node, path: Path) -> None:
         """Write a volume node to disk without compression (moved from ``evaluation``)."""
@@ -400,6 +436,7 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
           - Read resulting JSON metrics and MHA images and display them in the panel
         """
         self.evaluation_panel.clear_metrics()
+        self._drop_exported()  # what a run that failed before its end left: never another run's export
 
         # Ensure we have a transform node; if not, create an identity transform
         if not self.ui.inputTransformSelector.currentNode():
@@ -414,14 +451,14 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
         evaluation_key = self._current_key(self._evaluation_tabs, self._evaluation_input_selectors)
         if evaluation_key is None:
             # Static fallback: single input/reference pair (and optional mask)
-            input_volume_evaluation_node = self.ui.inputVolumeEvaluationSelector.currentNode()
-            reference_volume_evaluation_node = self.ui.referenceVolumeSelector.currentNode()
+            input_volume_evaluation_node = self._volume(self.ui.inputVolumeEvaluationSelector.currentNode())
+            reference_volume_evaluation_node = self._volume(self.ui.referenceVolumeSelector.currentNode())
             self._export_resampled(
                 input_volume_evaluation_node,
                 reference_volume_evaluation_node,
                 transform_node,
                 self._work_dir / "Volume.mha",
-                nearest=False,
+                nearest=input_volume_evaluation_node.IsA("vtkMRMLLabelMapVolumeNode"),
             )
             self._write_volume(reference_volume_evaluation_node, self._work_dir / "Reference.mha")
             args += ["-i", "Volume.mha", "--gt", "Reference.mha", "-o", "Evaluation"]
@@ -449,12 +486,14 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
                 selector.currentNode() is not None and selector.currentNode().IsA("vtkMRMLTransformNode")
                 for _required, selector in selectors.values()
             )
-            reference_node = items[1][1][1].currentNode() if len(items) > 1 and not takes_transform else None
+            reference_node = (
+                self._volume(items[1][1][1].currentNode()) if len(items) > 1 and not takes_transform else None
+            )
             if reference_node is not None and not reference_node.IsA("vtkMRMLVolumeNode"):
                 reference_node = None
             args += ["-o", "Evaluation"]
             for position, (key, (_required, selector)) in enumerate(items):
-                node = selector.currentNode()
+                node = self._volume(selector.currentNode())
                 if node is None:
                     continue
                 if position == 0:
@@ -489,6 +528,7 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
                 args += ["--mask", "Mask.mha"]
 
             args += ["--evaluation_file", evaluation_key.evaluation_file]
+        self._drop_exported()
 
         # Select device backend from parameter node (GPU indices or CPU fallback)
         if devices:
@@ -539,6 +579,7 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
         """
         # Clear previous metrics and images in both panels
         self.uncertainty_panel.clear_metrics()
+        self._drop_exported()
 
         app = self.template.ui.appComboBox.currentData
         args = ["uncertainty", app.get_name(), "-i", "Volume.mha", "-o", "Uncertainty"]
@@ -548,7 +589,8 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
             args += ["--uncertainty_file", key.evaluation_file]
             for name, (_required, selector) in self._uncertainty_input_selectors[key].items():
                 if selector.currentNode() is not None:
-                    args += ["--gt", self._save_entry(name, selector.currentNode())]
+                    args += ["--gt", self._save_entry(name, self._volume(selector.currentNode()))]
+        self._drop_exported()
 
         # Device selection (GPU or CPU)
         if devices:

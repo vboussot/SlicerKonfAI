@@ -595,15 +595,16 @@ class KonfAIAppTemplateWidget(AppTemplateWidget):
 
         Called by the selection panel at the end of ``on_app_selected``.
         """
-        # Enable QA sections based on app capabilities (evaluation/uncertainty support)
-        has_inference, has_evaluation, has_uncertainty = app.has_capabilities()
-
-        self.ui.evaluationCollapsible.setEnabled(has_evaluation or has_uncertainty)
-        if not has_evaluation and not has_uncertainty:
-            self.ui.evaluationCollapsible.collapsed = True
-
         for panel in self._panels:
             panel.on_app_changed(app)
+
+        # The QA section opens for any check the app's result can be given: its evaluation, its uncertainty, or an
+        # inspection, which asks nothing of the app but its task.
+        tabs = self.ui.qaTabWidget
+        checked = any(tabs.isTabEnabled(index) for index in range(tabs.count))
+        self.ui.evaluationCollapsible.setEnabled(checked)
+        if not checked:
+            self.ui.evaluationCollapsible.collapsed = True
 
     def cleanup(self) -> None:
         super().cleanup()

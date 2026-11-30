@@ -17,38 +17,41 @@
 """The Inspect tab of the QA panel: KonfAI Scout reads a result the way a person would at a viewer and lists what
 it finds, each finding one click away in the slice views.
 
-A prototype: the inspector is chosen in the tab itself (it belongs beside the remote server), no reference yet."""
+It is the third check of the app's result, beside its evaluation and its uncertainty: ``konfai-apps inspect APP``,
+where the app says the task. The inspector chosen in the tab is Scout's ``provider``: a heuristic, Scout's own model
+(on this machine, or on the remote server), a cloud model under the user's login. A reference is given with the case
+or left out."""
 
-import importlib.util
+import html
 import json
 import os
-import shutil
-import sys
+from itertools import takewhile
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
 import qt
 import slicer
-from KonfAILib.logic.mrml import has_node_content
+from KonfAILib.logic.mrml import has_node_content, labelmap_of
 
 if TYPE_CHECKING:
     from KonfAILib.widgets.panels.qa import KonfAIAppQAPanel
 
-#: Who reads the result: the name shown, Scout's provider, who receives the images when the inspector runs in the cloud.
+#: Who reads the result: the name shown, Scout's ``provider``, who receives the images when it is a cloud.
 INSPECTORS = (
     ("Heuristic (no model)", "mock", None),
-    ("Local server", "openai", None),
+    ("Local model (a GPU of 24 GB)", "scout", None),
     ("Claude (your Claude Code login)", "claude-code", "Anthropic"),
     ("ChatGPT (Codex login)", "codex", "OpenAI"),
 )
 SCALAR = ["vtkMRMLScalarVolumeNode"]
 LABELS = ["vtkMRMLSegmentationNode", "vtkMRMLLabelMapVolumeNode"]
-#: Of each task, Scout's roles for the two volumes, their names in the form and the nodes the second may be.
+#: Of each task: the names in the form of its two volumes, the nodes the second may be, and its references (a name,
+#: the nodes it may be), in the order ``konfai-apps inspect`` takes them.
 TASKS = {
-    "segmentation": (("image", "Image"), ("prediction", "Result"), LABELS),
-    "registration": (("fixed", "Fixed image"), ("moving", "Moving image"), SCALAR),
-    "synthesis": (("source", "Source image"), ("synthetic", "Synthetic image"), SCALAR),
+    "segmentation": ("Image", "Result", LABELS, (("Reference", LABELS),)),
+    "registration": ("Fixed image", "Moving image", SCALAR, (("Fixed labels", LABELS), ("Moving labels", LABELS))),
+    "synthesis": ("Source image", "Synthetic image", SCALAR, (("Target", SCALAR),)),
 }
 #: How hard the inspector looks: Scout's depths, by the tool calls they allow and the effort they ask.
 DEPTHS = (
@@ -68,11 +71,8 @@ class InspectTab(qt.QWidget):
         self._boxes: list[dict | None] = []
         self._report_path: Path | None = None
         self.form = qt.QFormLayout(self)
+        self.task = "segmentation"  # the app's: on_app_changed
 
-        self.task = qt.QComboBox()
-        self.task.addItems(list(TASKS))
-        self.task.setToolTip("Set from the app; change it to inspect another kind of result")
-        self.form.addRow("Task", self.task)
         self.first = self._selector("InspectFirst", SCALAR)
         self.second = self._selector("InspectSecond", LABELS)
         self.transform = self._selector("InspectTransform", ["vtkMRMLTransformNode"])
@@ -80,33 +80,36 @@ class InspectTab(qt.QWidget):
         self.form.addRow("Image", self.first)
         self.form.addRow("Result", self.second)
         self.form.addRow("Transform", self.transform)
-        self.task.currentIndexChanged.connect(self._on_task_changed)
+        self.references = [self._selector(f"InspectReference{i}", LABELS) for i in range(2)]
+        for reference in self.references:
+            reference.setToolTip("Optional: with it, what the result gets wrong is measured against it")
+            self.form.addRow("Reference", reference)
 
         settings = qt.QSettings()
         self.inspector = qt.QComboBox()
         for name, _provider, _destination in INSPECTORS:
             self.inspector.addItem(name)
         self.inspector.setCurrentIndex(min(int(settings.value(SETTINGS + "Inspector", 0)), len(INSPECTORS) - 1))
-        self.url = qt.QLineEdit(settings.value(SETTINGS + "Url", "http://localhost:8000/v1"))
-        self.url.setToolTip("An OpenAI-compatible server (vLLM, Ollama) on this machine or your network")
-        self.model = qt.QLineEdit(settings.value(SETTINGS + "Model", ""))
-        self.model.setPlaceholderText("model name")
-        row = qt.QHBoxLayout()
-        for widget in (self.inspector, self.url, self.model):
-            row.addWidget(widget)
-        self.form.addRow("Inspector", row)
-        self.inspector.currentIndexChanged.connect(self._on_inspector_changed)
-        self._on_inspector_changed()
+        self.inspector.setToolTip(
+            "The local model runs where the apps do, on this machine or on the remote server; "
+            "Claude and ChatGPT read from this machine, under your login"
+        )
+        self.form.addRow("Inspector", self.inspector)
         self.depth_choice = qt.QComboBox()
         for _depth, text in DEPTHS:
             self.depth_choice.addItem(text)
         self.depth_choice.setCurrentIndex(min(int(settings.value(SETTINGS + "Depth", 1)), len(DEPTHS) - 1))
-        self.depth_choice.setToolTip("Deeper finds more and takes longer (and costs more with a cloud model)")
+        self.depth_choice.setToolTip(
+            "How far a cloud model looks: deeper finds more, takes longer and costs more. "
+            "The local model looks at the depth it was measured at; the heuristic has none."
+        )
         self.form.addRow("Depth", self.depth_choice)
+        self.inspector.currentIndexChanged.connect(self._on_inspector_changed)
+        self._on_inspector_changed()
 
         self.verdict = qt.QLabel("")
         self.verdict.setWordWrap(True)
-        self.verdict.setTextFormat(qt.Qt.PlainText)
+        self.verdict.setTextFormat(qt.Qt.RichText)  # the verdict in bold; what follows it is escaped: _say
         self.form.addRow(self.verdict)
         self.report_button = qt.QPushButton("Full report…")
         self.report_button.clicked.connect(self._open_report)
@@ -126,6 +129,7 @@ class InspectTab(qt.QWidget):
         self.findings.setEditTriggers(qt.QAbstractItemView.NoEditTriggers)
         self.findings.setToolTip("Select a finding to read its description and locate it in the slice views")
         self.findings.currentCellChanged.connect(lambda row, *_: self._show_finding(row))
+        self.findings.hide()  # shown with a report that has findings
         self.form.addRow(self.findings)
         self.detail = qt.QLabel("")
         self.detail.setWordWrap(True)
@@ -148,25 +152,34 @@ class InspectTab(qt.QWidget):
         return selector
 
     def _on_task_changed(self) -> None:
-        (_, first), (_, second), types = TASKS[self.task.currentText]
+        first, second, types, references = TASKS[self.task]
         self.form.labelForField(self.first).setText(first)
         self.form.labelForField(self.second).setText(second)
         if list(self.second.nodeTypes) != types:
             self.second.nodeTypes = types
-        registration = self.task.currentText == "registration"
+        for selector, reference in zip(self.references, [*references, None]):
+            selector.setVisible(reference is not None)
+            self.form.labelForField(selector).setVisible(reference is not None)
+            if reference is not None:
+                self.form.labelForField(selector).setText(f"{reference[0]} (optional)")
+                if list(selector.nodeTypes) != reference[1]:
+                    selector.nodeTypes = reference[1]
+        registration = self.task == "registration"
         self.transform.setVisible(registration)
         self.form.labelForField(self.transform).setVisible(registration)
-        self.panel.set_parameter("InspectTask", self.task.currentText)  # the run button follows, as on any change
 
     def _on_inspector_changed(self) -> None:
-        local_server = INSPECTORS[self.inspector.currentIndex][1] == "openai"
-        self.url.setVisible(local_server)
-        self.model.setVisible(local_server)
+        # a depth is how far a cloud model looks: Scout's own looks as it was measured, the heuristic at one lead
+        self.depth_choice.setEnabled(INSPECTORS[self.inspector.currentIndex][2] is not None)
 
-    def on_app_changed(self, app) -> None:
-        task = (getattr(app, "get_task", lambda: None)() or "").lower()
-        if task in TASKS:
-            self.task.setCurrentText(task)
+    def on_app_changed(self, app) -> bool:
+        """The form of the app's task; whether Scout inspects a result of this app at all."""
+        task = (app.get_task() or "").lower()
+        if task in TASKS and task != self.task:
+            self.task = task
+            self._on_task_changed()
+        self._show(None)  # a report is of the app it was asked of
+        return task in TASKS
 
     def prefill(self) -> None:
         """What the app has just run on, unless the user chose otherwise."""
@@ -177,24 +190,22 @@ class InspectTab(qt.QWidget):
 
     def inputs_ok(self) -> bool:
         needed = [self.second.currentNode()]
-        if self.task.currentText == "registration":
+        if self.task == "registration":
             needed.append(self.transform.currentNode())
         return has_node_content(self.first.currentNode()) and all(node is not None for node in needed)
 
     def run(self, remote_server, devices: list[str]) -> None:
-        """Export the case, run ``konfai-scout inspect`` on it, show its report."""
+        """Export the case, have Scout inspect it as a result of the app, show its report."""
         name, provider, destination = INSPECTORS[self.inspector.currentIndex]
-        if importlib.util.find_spec("konfai_scout") is None:
-            package = "konfai-scout[codex]" if provider == "codex" else "konfai-scout"
-            return self._stop(f"Install {package} in Slicer's Python to inspect this result.")
         environment = qt.QProcessEnvironment.systemEnvironment()
-        if provider == "codex":
-            if importlib.util.find_spec("fastmcp") is None:
-                return self._stop("Install konfai-scout[codex] in Slicer's Python to enable ChatGPT.")
-            path = os.pathsep.join((environment.value("PATH") or os.defpath, str(Path.home() / ".local" / "bin")))
-            if shutil.which("codex", path=path) is None:
-                return self._stop("Install the Codex CLI, add it to Slicer's PATH and run codex login.")
-            environment.insert("PATH", path)
+        # where the Codex CLI and a tool installed by uv (the local model's server) live
+        path = os.pathsep.join((environment.value("PATH") or os.defpath, str(Path.home() / ".local" / "bin")))
+        environment.insert("PATH", path)
+        chosen = [selector.currentNode() for selector in self.references[: len(TASKS[self.task][3])]]
+        # the references are read in their order: one given after one left out would be taken for the other
+        references = list(takewhile(lambda node: node is not None, chosen))
+        if len(references) < sum(node is not None for node in chosen):
+            return self._stop(f'Give "{TASKS[self.task][3][len(references)][0]}" too: it comes first.')
         if destination and not slicer.util.confirmOkCancelDisplay(
             f"Scout will send views of this case to {destination} for inspection.\n\n"
             "Do not continue with data you are not allowed to share.",
@@ -203,68 +214,67 @@ class InspectTab(qt.QWidget):
             return self._stop("Inspection cancelled.")
         settings = qt.QSettings()
         settings.setValue(SETTINGS + "Inspector", self.inspector.currentIndex)
-        settings.setValue(SETTINGS + "Url", self.url.text)
-        settings.setValue(SETTINGS + "Model", self.model.text)
         settings.setValue(SETTINGS + "Depth", self.depth_choice.currentIndex)
         self._show(None)
-        self.verdict.setText(f"Preparing inspection with {name}…")
+        self._say(f"Preparing inspection with {name}…")
 
-        task = self.task.currentText
-        (first_role, _), (second_role, _), _ = TASKS[task]
+        task = self.task
+        depth = DEPTHS[self.depth_choice.currentIndex][0] if destination else "standard"
         work = self.panel._work_dir
         first, second = self.first.currentNode(), self.second.currentNode()
-        args = ["-u", "-m", "konfai_scout.cli", "inspect", "--task", task, "--name", second.GetName(), "--out", "Inspect", "--provider", provider]
-        args += ["--depth", DEPTHS[self.depth_choice.currentIndex][0]]
-        if task == "segmentation":
-            labels = self._export_labels(second, first, work / "prediction.mha")
-            args += ["--labels", labels] if labels else []
-        else:
-            self.panel._write_volume(second, work / f"{second_role}.mha")
-        if task == "registration":  # Slicer writes it in ITK's convention, the fixed point to the moving one
+        nodes = [first, second, *references]
+        app = self.panel.template.ui.appComboBox.currentData
+        files = [f"{i}.mha" for i in range(len(nodes))]
+        for index, (node, file) in enumerate(zip(nodes, files)):
+            # a registration's moving labels lie on the moving image, before it is brought onto the fixed one
+            self._export(node, second if task == "registration" and index == 3 else first, work / file, app)
+        run, given = files[:2], files[2:]
+        if task == "registration":  # the transform as ITK writes it: Scout samples it on the fixed grid
             slicer.util.saveNode(self.transform.currentNode(), str(work / "transform.h5"))
-            args += ["--input", "transform=transform.h5"]
-        self.panel._write_volume(first, work / f"{first_role}.mha")
-        args += ["--input", f"{first_role}={first_role}.mha", "--input", f"{second_role}={second_role}.mha"]
-        if provider == "openai":
-            # ponytail: a 32k window assumed (the trained model on a 24 GB card); the app should declare its own
-            args += ["--base-url", self.url.text, "--local-provider", "--max-context-tokens", "26000"]
-            args += ["--model", self.model.text] if self.model.text else []
-        if destination:
-            args.append("--allow-cloud-images")
+            run.append("transform.h5")
+        # what the app read then what it wrote, and the references
+        args = ["inspect", app.get_name(), "-o", "Inspect"]
+        args += [arg for file in run for arg in ("-i", file)] + [arg for file in given for arg in ("--gt", file)]
+        args += ["--provider", provider, "--depth", depth]
+        args += ["--allow-cloud-images"] if destination else []
+        args += ["--gpu", *devices] if devices else []
+        # a cloud model reads from this machine, under the user's login: a server lends its GPU, not its accounts
+        args += remote_server.cli_args() if remote_server is not None and not destination else []
         self.panel._update_logs(f"[KonfAI] Inspection of a {task} by: {name}.", False)
+        report = work / "Inspect" / "P000" / "report.json"  # konfai-apps names the one case by its position
 
         def on_end() -> None:
-            report = work / "Inspect" / "report.json"
             if not report.is_file():
                 return self._stop("Scout did not produce a report. See the module log for details.")
             self._show(json.loads(report.read_text()), report.with_suffix(".md"))
 
-        self.verdict.setText(f"Inspecting with {name}…")
-        self.panel.process.run(sys.executable, work, args, on_end, environment=environment)
+        self._say(f"Inspecting with {name}…")
+        self.panel.process.run("konfai-apps", work, args, on_end, environment=environment)
 
-    def _export_labels(self, result, image, path) -> str:
-        """A segmentation as a label map on the image's grid (Scout views a case on one grid); its label names."""
-        labelmap = result
-        if result.IsA("vtkMRMLSegmentationNode"):
-            labelmap = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", "KonfAIInspect")
-            slicer.modules.segmentations.logic().ExportVisibleSegmentsToLabelmapNode(result, labelmap, image)
-        colors = labelmap.GetDisplayNode().GetColorNode() if labelmap.GetDisplayNode() else None
-        values = [int(v) for v in np.unique(slicer.util.arrayFromVolume(labelmap)) if v != 0]
+    def _export(self, node, image, path, app) -> None:
+        """A volume or a label map as it is; a segmentation as a label map on ``image``'s grid (Scout views a case on
+        one grid), its segments under the app's label values: a structure of the result and of its reference then
+        share a value."""
+        if not node.IsA("vtkMRMLSegmentationNode"):
+            return self.panel._write_volume(node, path)
+        labelmap = labelmap_of(node, app, image)
         self.panel._write_volume(labelmap, path)
-        if labelmap is not result:
-            slicer.mrmlScene.RemoveNode(labelmap)
-        return ",".join(
-            f"{v}={(colors.GetColorName(v) if colors else str(v)).replace(',', ' ').replace('=', ' ')}" for v in values
-        )
+        slicer.mrmlScene.RemoveNode(labelmap)
+
+    def _say(self, text: str, verdict: str = "") -> None:
+        """The line above the findings: what the tab is doing, or the verdict in bold before its summary. What an
+        inspector wrote is shown as text, never read as markup."""
+        self.verdict.setText((f"<b>{html.escape(verdict)}.</b> " if verdict else "") + html.escape(text))
 
     def _stop(self, message: str) -> None:
-        self.verdict.setText(message)
+        self._say(message)
         self.panel._update_logs(message, False)
         self.panel.set_running(False)
 
     def _show(self, report: dict | None, report_path: Path | None = None) -> None:
         """The verdict and one row a finding; ``None`` empties the tab."""
         self.findings.setRowCount(0)
+        self.findings.hide()
         self.detail.clear()
         self._report_path = report_path
         self.report_button.setVisible(report_path is not None and report_path.is_file())
@@ -272,14 +282,13 @@ class InspectTab(qt.QWidget):
         if self._roi_id and (roi := slicer.mrmlScene.GetNodeByID(self._roi_id)):  # the last report's box goes with it
             slicer.mrmlScene.RemoveNode(roi)
         self._roi_id = None
-        self.verdict.setText("")
+        self._say("")
         if report is None:
             return
         if report.get("error"):
-            self.verdict.setText(f"The inspection stopped: {report['error']}")
+            self._say(f"The inspection stopped: {report['error']}")
         elif conclusion := report.get("conclusion"):
-            verdict = conclusion["verdict"].replace("_", " ").capitalize()
-            self.verdict.setText(f"{verdict}. {conclusion['summary']}")
+            self._say(conclusion["summary"], conclusion["verdict"].replace("_", " ").capitalize())
         for observation in report.get("observations", []):
             row = self.findings.rowCount
             self.findings.insertRow(row)
@@ -293,6 +302,7 @@ class InspectTab(qt.QWidget):
                 item.setData(qt.Qt.UserRole, observation["description"])
                 self.findings.setItem(row, column, item)
             self._boxes.append(observation.get("box_mm"))
+        self.findings.setVisible(self.findings.rowCount > 0)
         self.findings.resizeRowsToContents()
 
     def _open_report(self) -> None:
@@ -333,7 +343,11 @@ class InspectTab(qt.QWidget):
         if roi is None:
             roi = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLMarkupsROINode", "Scout finding")
             roi.SetLocked(True)
-            roi.GetDisplayNode().SetFillVisibility(False)
+            display = roi.GetDisplayNode()
+            display.SetFillVisibility(False)  # an outline: the place is to be looked at, not covered
+            display.SetFillOpacity(0)
+            display.SetHandlesInteractive(False)
+            display.SetPropertiesLabelVisibility(False)
             self._roi_id = roi.GetID()
         roi.SetCenter(*center)
         roi.SetSize(*(high - low))
