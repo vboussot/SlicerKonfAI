@@ -167,7 +167,7 @@ SlicerKonfAI uses it to name and describe the app (`display_name`, `short_descri
 
    With a remote server selected, the same CLI posts the job to the server and streams its logs.
 4. stdout and stderr are streamed to the log; tqdm output drives the progress bar and the speed label.
-5. The outputs are loaded back: `uint8` volumes as Segmentation nodes, other volumes as scalar volumes shown over the input, the inference stack as a Sequence (one item per member, named from `konfai-run.json`), metrics and result images in the Evaluation panel.
+5. The outputs are loaded back: `uint8` volumes as Segmentation nodes, other volumes as scalar volumes shown over the input, the inference stack as a Sequence (one item per member, named from the run's journal, `konfai-session.jsonl`), metrics and result images in the Evaluation panel.
 
 ### 🔌 Building a sister extension
 
