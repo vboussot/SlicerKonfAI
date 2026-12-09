@@ -1281,8 +1281,9 @@ class KonfAIAppInferencePanel(KonfAIAppPanel):
                 )
 
             stacks = sorted(path for path in (self._work_dir / "Output").rglob("InferenceStack.*") if path.is_file())
-            record = self._work_dir / "Output" / "konfai-run.json"
-            names = json.loads(record.read_text()).get("members") if record.is_file() else None
+            journal = self._work_dir / "Output" / "konfai-session.jsonl"  # its first line: the run's Session event
+            session = json.loads(journal.read_text().split("\n", 1)[0]) if journal.is_file() else {}
+            names = session.get("data", {}).get("members")
             sequence_node = self.load_stack(stacks[0], names) if stacks else self.clear_stack()
             if sequence_node is not None:
                 for key, value in attr.items():
@@ -1295,8 +1296,8 @@ class KonfAIAppInferencePanel(KonfAIAppPanel):
 
         The stack holds its members' channels member-major, their count in its header (konfai_members; a stack
         without it is one member a channel): a member of several channels, a displacement field, is one vector
-        volume. ``names`` (konfai-run.json's members) name them. The sequence keeps the count and the field mark,
-        which the uncertainty panel writes back into the stack it hands konfai-apps."""
+        volume. ``names`` (the members the run's journal names) name them. The sequence keeps the count and the field
+        mark, which the uncertainty panel writes back into the stack it hands konfai-apps."""
         from konfai.data.transform.ensemble import MEMBERS_ATTRIBUTE
         from konfai.utils.dataset import DISPLACEMENT_FIELD_ATTRIBUTE
 

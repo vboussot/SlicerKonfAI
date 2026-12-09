@@ -20,23 +20,26 @@ A prompted app declares a ``FIDUCIALS`` input (the prompts: points labelled ``po
 the order they were given) and an optional ``SEGMENTATION`` one (the last mask). Each placed, moved or deleted point
 runs the app again on the image, every prompt so far and the object's current segment, which may have been edited by
 hand in between; the result replaces that segment. The app runs in a session that keeps its model loaded
-(``python -m konfai_apps.interactive``), in Slicer's Python or on the selected konfai-apps server, so a correction
-costs a prediction, not a model load.
+(``konfai-apps infer <app> --session``), in Slicer's Python or on the selected konfai-apps server, so a correction
+costs a prediction, not a model load. The session is asked for boxes (``"incremental": true``): a prediction then
+says where its mask moved, and only those boxes are pasted into the segment.
 """
 
 import json
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
 import SimpleITK as sitk  # noqa: N813
 import sitkUtils
 import slicer
+import vtk
 from qt import QHBoxLayout, QLabel, QProcess, QProcessEnvironment, QPushButton, QVBoxLayout, QWidget
 
-PREFIX = "konfai-interactive:"
+PREFIX = "konfai-session:"
 # kind: (button, colour); the labels are the ones a prompted app reads (konfai.network.prompted)
 KINDS = {
     "positive": ("+ Point", (0.18, 0.75, 0.25)),
@@ -55,6 +58,63 @@ def prompted_inputs(app) -> tuple[str, str | None] | None:
     if prompts is None:
         return None
     return prompts, next((key for key, kind in types.items() if kind == "SEGMENTATION"), None)
+
+
+def grid_in_segmentation(volume_node, segmentation) -> vtk.vtkMatrix4x4:
+    """The volume's IJK to RAS matrix in the segmentation's own coordinates, both parent transforms taken in; refused
+    where these are a non-linear transform apart."""
+    between, grid = vtk.vtkMatrix4x4(), vtk.vtkMatrix4x4()
+    if not slicer.vtkMRMLTransformNode.GetMatrixTransformBetweenNodes(
+        volume_node.GetParentTransformNode(), segmentation.GetParentTransformNode(), between
+    ):
+        raise ValueError("the image and the segmentation are a non-linear transform apart: harden it")
+    volume_node.GetIJKToRASMatrix(grid)
+    vtk.vtkMatrix4x4.Multiply4x4(between, grid, grid)
+    return grid
+
+
+@contextmanager
+def segment_reference(volume_node, segmentation):
+    """The reference a segment is read and written on, voxel for voxel with the volume: a labelmap on the volume's
+    grid in the segmentation's own coordinates, under its parent transform. With the volume itself, Slicer (5.12)
+    writes the segment a voxel or more off when the two are under different transforms: its labelmap import applies
+    the transform between them twice. Between this reference and the segmentation there is none."""
+    reference = slicer.modules.volumes.logic().CreateAndAddLabelVolume(volume_node, "__grid__")
+    try:
+        reference.SetIJKToRASMatrix(grid_in_segmentation(volume_node, segmentation))
+        reference.SetAndObserveTransformNodeID(segmentation.GetTransformNodeID())
+        yield reference
+    finally:
+        slicer.mrmlScene.RemoveNode(reference)
+
+
+def paste(volume_node, segmentation, segment: str, box: tuple, values: np.ndarray):
+    """``values`` (a mask, z y x) in place of ``box`` (slices z y x of the volume's grid) in the segment: in its
+    labelmap itself when that lies on the volume's grid, holds the box and is the segment's alone (the labelmap and
+    the segment returned, to signal once every box is in); else the segment read whole, the box put in, written back
+    (None)."""
+    held = segmentation.GetSegmentation()
+    name = slicer.vtkSegmentationConverter.GetSegmentationBinaryLabelmapRepresentationName()
+    alone = len(held.GetSegmentIDsForLayer(held.GetLayerIndex(segment))) == 1
+    if held.GetSourceRepresentationName() == name and alone:
+        labelmap = held.GetSegment(segment).GetRepresentation(name)
+        grid, own = grid_in_segmentation(volume_node, segmentation), vtk.vtkMatrix4x4()
+        labelmap.GetImageToWorldMatrix(own)
+        if all(abs(own.GetElement(i, j) - grid.GetElement(i, j)) < 1e-6 for i in range(3) for j in range(4)):
+            extent = labelmap.GetExtent()  # x y z, inclusive
+            starts = [extent[4 - 2 * axis] for axis in range(3)]
+            if all(
+                starts[axis] <= side.start and side.stop - 1 <= extent[5 - 2 * axis] for axis, side in enumerate(box)
+            ):
+                array = slicer.util.arrayFromSegmentInternalBinaryLabelmap(segmentation, segment)
+                at = tuple(slice(side.start - start, side.stop - start) for side, start in zip(box, starts))
+                array[at] = values * held.GetSegment(segment).GetLabelValue()
+                return labelmap, held.GetSegment(segment)
+    with segment_reference(volume_node, segmentation) as reference:
+        mask = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation, segment, reference)
+        mask[box] = values
+        slicer.util.updateSegmentBinaryLabelmapFromArray(mask, segmentation, segment, reference)
+    return None
 
 
 class InteractiveSegmentation(QWidget):
@@ -94,9 +154,12 @@ class InteractiveSegmentation(QWidget):
         self.process.finished.connect(self._on_worker_finished)
         self._worker_key = None  # (app, devices) the running worker serves
         self._ready = False
-        self._busy = False  # a request sent, its answer not yet read
-        self._pending = False  # prompts changed while a request ran
-        self._request = 0
+        self._pending = False  # prompts changed while a prediction ran
+        self._inflight = None  # the id of the Object event whose Prediction is awaited
+        self._asked = None  # the id of the one whose Prediction is still wanted (None: prompts reset since)
+        self._image = None  # the id of the session's image
+        self._objects: dict[str, str] = {}  # each segment's object in the session
+        self._added = None  # the segment whose object the event in flight adds
         self._app = None
         self._keys: tuple[str, str | None] | None = None
         self._dir = Path(tempfile.mkdtemp(prefix="konfai-interactive-"))
@@ -104,7 +167,14 @@ class InteractiveSegmentation(QWidget):
         self._observers: list[tuple[object, int]] = []
         self._order: list[tuple[str, str]] = []  # (kind, control point ID), in the order they were given
         self._volume = None  # (node ID, image MTime) of the exported volume, and its SimpleITK header
-        self._header = None
+        self._header: sitk.Image = None
+        self._opening = None  # the id of the Session event that asks the worker for boxes
+        self._revision = 0  # the session's revision the segments hold
+        self._said: list[dict] = []  # the events of the revision being said
+        self._where: dict[str, tuple] = {}  # each object's volume, segmentation and segment
+        self._grids: dict[str, bool] = {}  # whether each output is shown: its object's first, on the image's grid
+        self._shown: dict[str, str] = {}  # each object's output shown, by its group
+        self._said_hash: dict[str, str] = {}  # each object's shown output, as the session last said it: its hash
         self._segment = None  # the current object's segment ID
         self._sent = None  # what the last request was made of: one click fires several events
         self._target: tuple = ()  # the volume, segmentation and segment the request in progress answers into
@@ -125,14 +195,19 @@ class InteractiveSegmentation(QWidget):
     def _start_worker(self) -> None:
         devices = self.panel.template.get_device()
         server, _ = self.panel.template.get_remote_server()
-        key = (self._app.get_name(), tuple(devices), str(server))
+        settings = self.panel._param_override_set_args() if server is None else []  # a server's runs the app as it is
+        key = (self._app.get_name(), tuple(devices), str(server), tuple(settings))  # a change starts another worker
         if self._worker_key == key and self.process.state() != QProcess.NotRunning:
             return
         self._stop_worker()
         self._worker_key, self._ready = key, False
-        args = ["-u", "-m", "konfai_apps.interactive", self._app.get_name()]
-        if devices:
-            args += ["--gpu", *devices]
+        self._image, self._objects, self._volume = None, {}, None  # a new session holds nothing yet
+        self._opening, self._where = None, {}
+        # The app's own inference, kept loaded (konfai-apps infer --session), tuned as the inference panel tunes it;
+        # its outputs and its journal (konfai-session.jsonl) in session/.
+        args = ["-u", "-m", "konfai_apps", "infer", self._app.get_name(), "--session", "-o", str(self._dir / "session")]
+        args += ["--gpu", *devices] if devices else ["--cpu", "1"]
+        args += settings
         environment = QProcessEnvironment.systemEnvironment()
         if server is not None:
             options = server.cli_args()
@@ -154,7 +229,7 @@ class InteractiveSegmentation(QWidget):
             if not self.process.waitForFinished(5000):
                 self.process.kill()
                 self.process.waitForFinished(2000)
-        self._ready, self._busy, self._pending = False, False, False
+        self._ready, self._inflight, self._pending = False, None, False
 
     def _on_worker_error(self, error) -> None:
         if error == QProcess.FailedToStart and self._worker_key is not None:
@@ -173,7 +248,7 @@ class InteractiveSegmentation(QWidget):
     def _on_worker_finished(self, *_) -> None:
         if self._worker_key is not None:  # not stopped by us
             self._show_error("The segmentation worker stopped. See the module log and place a point to retry.")
-        self._worker_key, self._ready, self._busy, self._sent = None, False, False, None
+        self._worker_key, self._ready, self._inflight, self._sent = None, False, None, None
 
     def _on_output(self) -> None:
         while self.process.canReadLine():
@@ -182,29 +257,126 @@ class InteractiveSegmentation(QWidget):
                 if line:
                     self.panel._update_logs(line, False)
                 continue
-            word, _, rest = line[len(PREFIX) :].strip().partition(" ")
-            if word == "ready":
-                self._ready = True
-                self._run()
+            message = json.loads(line[len(PREFIX) :])
+            if message.get("type") == "Session" or (self._opening and message.get("refused") == self._opening):
+                if self._opening is None:  # the worker's own Session: boxes asked for, once
+                    self._opening = self._send("Session", "add", "/session", {"incremental": True})["id"]
+                elif "refused" in message:  # the session did not open: the next prompt starts another worker
+                    self._stop_worker()
+                    self._show_error(f"The segmentation session did not start. {message['reason']}")
+                else:
+                    self._ready, self._revision, self._said, self._grids, self._shown = True, 0, [], {}, {}
+                    self._run()
                 continue
-            request, _, detail = rest.partition(" ")
-            self._busy = False
-            output = self._dir / f"out{request}"
-            if int(request) != self._request:
+            shown = self._revise(message)
+            cause = message.get("refused") if "refused" in message else message.get("data", {}).get("cause")
+            answer = message.get("type") == "Prediction" or "refused" in message
+            if not answer or cause != self._inflight:
+                continue  # an event the session took, or an answer to an Image event
+            self._inflight = None
+            if "refused" in message and self._added is not None:  # an object the session did not take: added again
+                self._objects.pop(self._added, None)
+            failed = "refused" not in message and "error" in message["data"]
+            if cause != self._asked:
                 pass  # an answer for prompts reset since: nothing to show
-            elif word == "done":
-                try:
-                    self._load(output, float(detail))
-                except Exception as error:
-                    self._sent = None
-                    self._show_error(f"Could not display the segmentation. {error}")
-            else:
+            elif "refused" in message:
                 self._sent = None  # the same prompts may be tried again
-                self._show_error(f"Segmentation failed. {detail}")
-            shutil.rmtree(output, ignore_errors=True)  # loaded, or no longer wanted
+                self._show_error(f"Segmentation failed. {message['reason']}")
+            elif failed:
+                self._sent = None
+                self._show_error(f"Segmentation failed. {message['data']['error']}")
+            else:  # its boxes pasted already, or why not said
+                self._remember(message["data"].get("outputs", {}))
+                if shown:
+                    self.status.setText(
+                        f"Segmented in {message['data']['seconds']:.1f} s ({len(self._order)} prompts)."
+                    )
             if self._pending:
                 self._pending = False
                 self._run()
+
+    def _revise(self, message: dict) -> bool:
+        """An incremental session's events: those of its outputs kept until the event that ends their revision (a
+        Prediction, the answer to a removal, a Resync); then, from the revision the segments hold, each box of an
+        object's shown output pasted into its segment, each labelmap signalled once. A failed prediction pastes
+        nothing; a revision missed, said in part or not pasted whole asks for a Resync at the next. An object whose
+        segment was deleted is removed, as a reset removes it: a segment restored then is a new object's. Whether every
+        box of a shown output went in (none off the image's grid, none of a segment deleted since)."""
+        data = message.get("data", {})
+        if message.get("type") in ("PredictionStarted", "OutputDescription", "OutputUpdate", "OutputRemoved"):
+            self._said.append(message)
+            return True
+        if "refused" in message or "revision" not in data:
+            return True
+        said, self._said = self._said, []
+        if data.get("base", data.get("since")) != self._revision or "error" in data:  # missed, failed or said in part
+            for entry in said:  # none pasted
+                if entry["type"] == "OutputUpdate":
+                    (self._dir / "session" / entry["data"]["path"]).unlink(missing_ok=True)
+            if data["revision"] == self._revision:
+                return True
+            self._send("Resync", "add", "/session", {"since": self._revision})
+            return False
+        touched, shown, revision = set(), True, data["revision"]
+        for entry in said:
+            _, _, image, _, name, _, group = entry["path"].split("/")[:7] if "/outputs/" in entry["path"] else [""] * 7
+            if entry["type"] == "OutputDescription":
+                first = self._shown.setdefault(name, group) == group
+                self._grids[entry["path"]] = first and self._on_grid(entry["data"])
+            if entry["type"] != "OutputUpdate":
+                continue
+            file = self._dir / "session" / entry["data"]["path"]
+            if image != self._image or self._shown.get(name) != group:
+                file.unlink(missing_ok=True)  # not shown
+                continue
+            volume_node, segmentation, segment = self._where.get(name, (None, None, ""))
+            there = all(
+                node is not None and slicer.mrmlScene.IsNodePresent(node) for node in (volume_node, segmentation)
+            )
+            if not there or not segmentation.GetSegmentation().GetSegment(segment):
+                shown = False
+                if self._where.pop(name, None) is not None:  # its segment gone: the object goes, as a reset lets it go
+                    self._objects = {held: known for held, known in self._objects.items() if known != name}
+                    self._said_hash.pop(name, None)
+                    self._send("Object", "remove", f"/images/{self._image}/objects/{name}", {})
+            elif not self._grids.get(entry["path"]):
+                shown = False
+            else:
+                try:
+                    values = sitk.GetArrayFromImage(sitk.ReadImage(str(file))) > 0
+                    box = tuple(slice(*side) for side in reversed(entry["data"]["box"]))
+                    touched.add(paste(volume_node, segmentation, segment, box, values))
+                except Exception as error:  # not pasted: the segments stay at their revision, resynced at the next
+                    shown, revision = False, self._revision
+                    self._show_error(f"Could not display the segmentation. {error}")
+            file.unlink(missing_ok=True)  # pasted: the journal keeps its hash
+        self._revision = revision
+        for labelmap, pasted in touched - {None}:  # the image, then its segment: the views redraw
+            labelmap.Modified()
+            pasted.Modified()
+        return shown
+
+    def _on_grid(self, described: dict) -> bool:
+        """Whether an output lies on the image's grid, said if not: a box is pasted on the image's voxels."""
+        header = self._header
+        same = (
+            list(described["size"]) == list(header.GetSize())
+            and np.allclose(described["spacing"], header.GetSpacing(), rtol=0, atol=1e-6)
+            and np.allclose(described["origin"], header.GetOrigin(), rtol=0, atol=1e-4)
+            and np.allclose(np.ravel(described["direction"]), header.GetDirection(), rtol=0, atol=1e-6)
+        )
+        if not same:
+            self._show_error("The segmentation is not on the image's grid: it cannot be shown.")
+        return same
+
+    def _send(self, type_: str, kind: str, path: str, data: dict) -> dict:
+        """A new event of Slicer's (:func:`konfai_apps.interactive.event`), written to the worker: the event."""
+        from konfai_apps.interactive import event
+
+        sent = event(type_, kind, path, data, source="slicer")
+        if self.process.write((json.dumps(sent) + "\n").encode()) < 0:
+            raise RuntimeError("Could not send the prompts to the segmentation worker.")
+        return sent
 
     # ---- prompts ----------------------------------------------------------------------------------------------
 
@@ -278,7 +450,7 @@ class InteractiveSegmentation(QWidget):
         """The prompts changed: run again, now or once the run in progress answers."""
         if self._keys is None:
             return
-        if self._busy:
+        if self._inflight is not None:
             self._pending = True
             return
         self._run()
@@ -287,7 +459,7 @@ class InteractiveSegmentation(QWidget):
         try:
             self._send_prediction()
         except Exception as error:
-            self._busy, self._sent = False, None
+            self._inflight, self._sent = None, None
             self._show_error(f"Could not prepare the prediction. {error}")
 
     def _send_prediction(self) -> None:
@@ -304,7 +476,7 @@ class InteractiveSegmentation(QWidget):
         self._start_worker()
         if not self._ready:
             return  # sent once the worker says it is ready
-        from konfai.utils.dataset import write_landmarks
+        from konfai_apps.interactive import uuid7
 
         state = (volume_node.GetID(), volume_node.GetImageData().GetMTime())
         sent = (points.tobytes(), tuple(kinds), state)
@@ -316,24 +488,52 @@ class InteractiveSegmentation(QWidget):
             image = sitkUtils.PullVolumeFromSlicer(volume_node)
             sitk.WriteImage(image, str(self._dir / "Volume.mha"))
             self._volume, self._header = state, image
-        prompts_key, previous_key = self._keys
-        write_landmarks(points, self._dir / f"{prompts_key}.fcsv", kinds)
-        inputs = [[str(self._dir / "Volume.mha")], [str(self._dir / f"{prompts_key}.fcsv")]]
+            if self._image is not None:  # the last image, and its objects, let go
+                self._send("Image", "remove", f"/images/{self._image}", {})
+            self._image, self._objects, self._where = uuid7(), {}, {}
+            self._send("Image", "add", f"/images/{self._image}", {"uri": str(self._dir / "Volume.mha")})
+        _, previous_key = self._keys
+        inputs = [{"image": self._image}, {"points": points.tolist(), "kinds": list(kinds)}]
         segmentation, segment = self._current_segment(volume_node)
+        known = self._objects.get(segment)
+        if known in self._where and self._where[known][1] is not segmentation:  # that ID in another segmentation
+            known = None  # an object of its own: its boxes are its segment's
         if previous_key is not None:
-            mask = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation, segment, volume_node)
-            if mask is not None and mask.any():
-                previous = sitk.GetImageFromArray((mask > 0).astype(np.uint8))
+            with segment_reference(volume_node, segmentation) as reference:
+                mask = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation, segment, reference)
+            mask = None if mask is None else (mask > 0).astype(np.uint8)
+            said = self._said_hash.get(known) if known is not None else None
+            # The segment handed only where it is not what the session last said of it (edited by hand, or drawn
+            # before the first prompt): the session goes on from its own mask otherwise.
+            if mask is not None and (mask.any() if said is None else self._hash(mask) != said):
+                previous = sitk.GetImageFromArray(mask)
                 previous.CopyInformation(self._header)
                 sitk.WriteImage(previous, str(self._dir / f"{previous_key}.mha"))
-                inputs.append([str(self._dir / f"{previous_key}.mha")])
-        self._request += 1
-        output = self._dir / f"out{self._request}"
-        self._busy, self._sent, self._target = True, sent, (volume_node, segmentation, segment)
+                inputs.append({"file": str(self._dir / f"{previous_key}.mha")})
+        self._objects[segment] = known or uuid7()
+        self._where[self._objects[segment]] = (volume_node, segmentation, segment)
+        path = f"/images/{self._image}/objects/{self._objects[segment]}"
+        asked = self._send("Object", "update" if known else "add", path, {"inputs": inputs})
+        self._sent, self._target = sent, (volume_node, segmentation, segment)
+        self._inflight = self._asked = asked["id"]
+        self._added = None if known else segment
         self.status.setText("Segmenting…")
-        request = {"id": self._request, "inputs": inputs, "output": str(output)}
-        if self.process.write((json.dumps(request) + "\n").encode()) < 0:
-            raise RuntimeError("Could not send the prompts to the segmentation worker.")
+
+    def _remember(self, outputs: dict) -> None:
+        """The hash the session says of the requested object's output: its segment hashes the same until edited."""
+        known = self._objects.get(self._target[2]) if self._target else None
+        if known is None:
+            return
+        group = self._shown.get(known)
+        if isinstance(outputs.get(group), dict) and "hash" in outputs[group]:
+            self._said_hash[known] = outputs[group]["hash"]
+
+    def _hash(self, mask: np.ndarray) -> str:
+        """A mask on the image's grid hashed as the session hashes its output, by tiles."""
+        from konfai_apps.interactive import tiled_hash
+
+        geometry = {key: np.asarray(getattr(self._header, f"Get{key}")()) for key in ("Origin", "Spacing", "Direction")}
+        return tiled_hash(mask[None], geometry)
 
     def _current_segment(self, volume_node):
         """The output segmentation and the current object's segment in it, made if missing."""
@@ -348,26 +548,6 @@ class InteractiveSegmentation(QWidget):
             self._segment = segmentation.GetSegmentation().AddEmptySegment("", f"Object {count + 1}")
         return segmentation, self._segment
 
-    def _load(self, output: Path, seconds: float) -> None:
-        found = sorted(output.rglob("*.mha"))
-        if not found:
-            self._show_error("The model returned no segmentation volume.")
-            return
-        # Into what the request was made for, whatever the selectors show now.
-        volume_node, segmentation, segment = self._target
-        if not all(slicer.mrmlScene.IsNodePresent(node) for node in (volume_node, segmentation)):
-            self.status.setText("The image or the segmentation of the request is gone.")
-            return
-        if segmentation.GetSegmentation().GetSegment(segment) is None:
-            self.status.setText("The segment of the request is gone.")
-            return
-        mask = (sitk.GetArrayFromImage(sitk.ReadImage(str(found[0]))) > 0).astype(np.uint8)
-        slicer.util.updateSegmentBinaryLabelmapFromArray(mask, segmentation, segment, volume_node)
-        if mask.any():
-            self.status.setText(f"Segmented in {seconds:.1f} s ({len(self._order)} prompts).")
-        else:
-            self.status.setText("The model returned an empty mask. Try a positive point inside the object.")
-
     # ---- objects ----------------------------------------------------------------------------------------------
 
     def _clear_prompts(self) -> None:
@@ -376,16 +556,21 @@ class InteractiveSegmentation(QWidget):
                 node.RemoveAllControlPoints()
         self._order = []
         self._pending, self._sent = False, None
-        self._request += 1  # the answer of a run in progress is for prompts that are gone
+        self._asked = None  # the answer of a prediction in progress is for prompts that are gone
 
     def reset(self) -> None:
         self._clear_prompts()
+        known = self._objects.pop(self._segment, None) if self._segment is not None else None
+        if known is not None and self._ready:  # its history let go too: the next point starts it again
+            del self._where[known]  # a prediction of it still running not pasted
+            self._send("Object", "remove", f"/images/{self._image}/objects/{known}", {})
         segmentation = self.panel.ui.outputVolumeSelector.currentNode()
         if self._segment is not None and segmentation is not None and segmentation.IsA("vtkMRMLSegmentationNode"):
             volume_node = self.panel.ui.inputVolumeSelector.currentNode()
             if volume_node is not None and segmentation.GetSegmentation().GetSegment(self._segment) is not None:
                 empty = np.zeros(slicer.util.arrayFromVolume(volume_node).shape, np.uint8)
-                slicer.util.updateSegmentBinaryLabelmapFromArray(empty, segmentation, self._segment, volume_node)
+                with segment_reference(volume_node, segmentation) as reference:  # kept on the image's voxels
+                    slicer.util.updateSegmentBinaryLabelmapFromArray(empty, segmentation, self._segment, reference)
         self.status.setText("Place a point to segment.")
 
     def new_object(self) -> None:
