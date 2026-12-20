@@ -335,10 +335,7 @@ class InteractiveSegmentation(QWidget):
             )
             if not there or not segmentation.GetSegmentation().GetSegment(segment):
                 shown = False
-                if self._where.pop(name, None) is not None:  # its segment gone: the object goes, as a reset lets it go
-                    self._objects = {held: known for held, known in self._objects.items() if known != name}
-                    self._said_hash.pop(name, None)
-                    self._send("Object", "remove", f"/images/{self._image}/objects/{name}", {})
+                self._drop(name)  # its segment gone: the object goes, as a reset lets it go
             elif not self._grids.get(entry["path"]):
                 shown = False
             else:
@@ -510,6 +507,9 @@ class InteractiveSegmentation(QWidget):
                 previous.CopyInformation(self._header)
                 sitk.WriteImage(previous, str(self._dir / f"{previous_key}.mha"))
                 inputs.append({"file": str(self._dir / f"{previous_key}.mha")})
+                if known is not None:  # the session's boxes would count from its own mask: a new object, said whole
+                    self._drop(known)
+                    known = None
         self._objects[segment] = known or uuid7()
         self._where[self._objects[segment]] = (volume_node, segmentation, segment)
         path = f"/images/{self._image}/objects/{self._objects[segment]}"
@@ -518,6 +518,13 @@ class InteractiveSegmentation(QWidget):
         self._inflight = self._asked = asked["id"]
         self._added = None if known else segment
         self.status.setText("Segmenting…")
+
+    def _drop(self, name: str) -> None:
+        """Object ``name`` let go, with the session's outputs and states of it."""
+        if self._where.pop(name, None) is not None:
+            self._objects = {held: known for held, known in self._objects.items() if known != name}
+            self._said_hash.pop(name, None)
+            self._send("Object", "remove", f"/images/{self._image}/objects/{name}", {})
 
     def _remember(self, outputs: dict) -> None:
         """The hash the session says of the requested object's output: its segment hashes the same until edited."""
