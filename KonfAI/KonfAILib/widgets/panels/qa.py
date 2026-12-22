@@ -147,12 +147,14 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
         # Scout inspects a segmentation, a registration or a synthesis: the app says which it is
         self.ui.qaTabWidget.setTabEnabled(self.ui.qaTabWidget.indexOf(self.inspect), self.inspect.on_app_changed(app))
         tabs = app.get_uncertainties_inputs()
-        self._uncertainty_input_selectors = self._fill_tabs(self._uncertainty_tabs, tabs, "Unc")
+        # a segmentation is written under the app's label values (labelmap_of): an app without a terminology has none
+        segments = ("SEGMENTATION",) if app.get_terminology() else ()
+        self._uncertainty_input_selectors = self._fill_tabs(self._uncertainty_tabs, tabs, "Unc", segments)
         self._uncertainty_tabs.setVisible(bool(tabs))
         # The selectors' signals fired while the previous app's were still in place: check Run on the new ones.
         self.template.update_gui_from_parameter_node()
 
-    def _fill_tabs(self, tab_widget, tabs: dict, prefix: str, segments: tuple[str, ...] = ("SEGMENTATION",)) -> dict:
+    def _fill_tabs(self, tab_widget, tabs: dict, prefix: str, segments: tuple[str, ...]) -> dict:
         """One tab of ``tab_widget`` per config of ``tabs`` ({EvaluationKey: entries}), a node selector per entry,
         each selection kept under ``{prefix}/{config file}/{entry}``. An entry of the types ``segments`` takes a
         segmentation node too (``_volume`` writes it). Returns {EvaluationKey: {entry: (required, selector)}} in the
@@ -197,14 +199,16 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
         # The positional CLI routing needs an input entry per evaluation (a measure of the
         # prediction alone, a field's Jacobian, has no reference); otherwise keep the static fallback.
         dynamic = bool(evaluations_inputs) and all(evaluations_inputs.values())
-        # A segmentation app's result and its reference are label maps, whatever type its evaluation declares: the
-        # result is taken as the scene holds it, a segmentation node.
-        segmenting = (app.get_task() or "").lower() == "segmentation"
+        # A segmentation is written under the app's label values (labelmap_of): an app without a terminology has none,
+        # its entries take label maps. A segmentation app's result and its reference are label maps, whatever type its
+        # evaluation declares: the result is taken as the scene holds it, a segmentation node.
+        labelled = bool(app.get_terminology())
+        segmenting = labelled and (app.get_task() or "").lower() == "segmentation"
         self._evaluation_input_selectors = self._fill_tabs(
             self._evaluation_tabs,
             evaluations_inputs if dynamic else {},
             "Eval",
-            ("SEGMENTATION", "VOLUME") if segmenting else ("SEGMENTATION",),
+            ("SEGMENTATION", "VOLUME") if segmenting else ("SEGMENTATION",) if labelled else (),
         )
         volumes = ["vtkMRMLScalarVolumeNode", "vtkMRMLLabelMapVolumeNode"]
         for selector in (self.ui.inputVolumeEvaluationSelector, self.ui.referenceVolumeSelector):

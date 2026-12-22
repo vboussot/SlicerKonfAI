@@ -91,8 +91,7 @@ class InspectTab(qt.QWidget):
             self.inspector.addItem(name)
         self.inspector.setCurrentIndex(min(int(settings.value(SETTINGS + "Inspector", 0)), len(INSPECTORS) - 1))
         self.inspector.setToolTip(
-            "The local model runs where the apps do, on this machine or on the remote server; "
-            "Claude and ChatGPT read from this machine, under your login"
+            "The local model runs on this machine; Claude and ChatGPT read from it too, under your login"
         )
         self.form.addRow("Inspector", self.inspector)
         self.depth_choice = qt.QComboBox()
@@ -136,7 +135,7 @@ class InspectTab(qt.QWidget):
         self.detail.setTextFormat(qt.Qt.PlainText)
         self.detail.setTextInteractionFlags(qt.Qt.TextSelectableByMouse)
         self.form.addRow(self.detail)
-        self._on_task_changed()
+        self._on_task_changed(True)
 
     def _selector(self, key: str, node_types: list[str]):
         """A node selector kept in the parameter node: its change updates the run button as every selector's does."""
@@ -151,8 +150,16 @@ class InspectTab(qt.QWidget):
         )
         return selector
 
-    def _on_task_changed(self) -> None:
+    def _on_task_changed(self, labelled: bool) -> None:
+        """The form of ``self.task``; a segmentation node offered only for an app whose labels have values
+        (``labelled``): one is exported under them."""
+
+        def allowed(nodes: list[str]) -> list[str]:
+            return [node for node in nodes if labelled or node != "vtkMRMLSegmentationNode"]
+
         first, second, types, references = TASKS[self.task]
+        types = allowed(types)
+        references = tuple((name, allowed(nodes)) for name, nodes in references)
         self.form.labelForField(self.first).setText(first)
         self.form.labelForField(self.second).setText(second)
         if list(self.second.nodeTypes) != types:
@@ -175,9 +182,9 @@ class InspectTab(qt.QWidget):
     def on_app_changed(self, app) -> bool:
         """The form of the app's task; whether Scout inspects a result of this app at all."""
         task = (app.get_task() or "").lower()
-        if task in TASKS and task != self.task:
+        if task in TASKS:
             self.task = task
-            self._on_task_changed()
+            self._on_task_changed(bool(app.get_terminology()))
         self._show(None)  # a report is of the app it was asked of
         return task in TASKS
 
@@ -258,8 +265,10 @@ class InspectTab(qt.QWidget):
         if not node.IsA("vtkMRMLSegmentationNode"):
             return self.panel._write_volume(node, path)
         labelmap = labelmap_of(node, app, image)
-        self.panel._write_volume(labelmap, path)
-        slicer.mrmlScene.RemoveNode(labelmap)
+        try:
+            self.panel._write_volume(labelmap, path)
+        finally:
+            slicer.mrmlScene.RemoveNode(labelmap)
 
     def _say(self, text: str, verdict: str = "") -> None:
         """The line above the findings: what the tab is doing, or the verdict in bold before its summary. What an

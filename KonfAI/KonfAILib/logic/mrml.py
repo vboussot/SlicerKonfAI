@@ -46,10 +46,10 @@ def terminology_table(app):
     table = slicer.util.getFirstNodeByClassByName("vtkMRMLColorTableNode", name)
     if table is None:
         table = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLColorTableNode", name)
+        table.SetHideFromEditors(False)  # the export's color table selector lists no hidden node
     # filled at each call: an app updated since holds other labels than the table the scene kept
     table.SetTypeToUser()
     table.SetNumberOfColors(max(terminology) + 1)
-    table.NamesInitialisedOn()
     for value in range(table.GetNumberOfColors()):
         table.SetColor(value, "", 0, 0, 0, 0)
     for value, entry in terminology.items():
@@ -61,16 +61,27 @@ def terminology_table(app):
 def labelmap_of(segmentation_node, app, reference=None):
     """A new label map node of a segmentation, its segments under the values the app's terminology gives their names
     (:func:`terminology_table`), on ``reference``'s grid or the segmentation's own. Slicer's own export numbers the
-    segments in their order: a file written from it would not hold the app's labels. The caller removes the node."""
+    segments in their order: a file written from it would not hold the app's labels. The caller removes the node.
+
+    Refused when no segment is named as one of the app's labels (a reference loaded with its own names): every one
+    would take a value past the app's."""
     import slicer
     import vtk
 
+    table = terminology_table(app)
+    segmentation = segmentation_node.GetSegmentation()
+    names = [segmentation.GetNthSegment(i).GetName() for i in range(segmentation.GetNumberOfSegments())]
+    if table is not None and not any(table.GetColorIndexByName(name) >= 0 for name in names):
+        raise ValueError(
+            f"No segment of '{segmentation_node.GetName()}' ({', '.join(names)}) is named as a label of the app. "
+            f"Name them as the app does (the color table '{table.GetName()}'), or give a label map."
+        )
     labelmap = slicer.mrmlScene.AddNewNodeByClass("vtkMRMLLabelMapVolumeNode", segmentation_node.GetName() + "_labels")
     ids = vtk.vtkStringArray()
-    segmentation_node.GetSegmentation().GetSegmentIDs(ids)
+    segmentation.GetSegmentIDs(ids)
     whole = slicer.vtkSegmentation.EXTENT_REFERENCE_GEOMETRY
     # ponytail: an app without a terminology has no values to keep, its segments go 1..N in their order
     slicer.modules.segmentations.logic().ExportSegmentsToLabelmapNode(
-        segmentation_node, ids, labelmap, reference, whole, terminology_table(app)
+        segmentation_node, ids, labelmap, reference, whole, table
     )
     return labelmap
