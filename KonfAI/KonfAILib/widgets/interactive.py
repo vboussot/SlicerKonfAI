@@ -158,8 +158,9 @@ class InteractiveSegmentation(QWidget):
         self._inflight = None  # the id of the Object event whose Prediction is awaited
         self._asked = None  # the id of the one whose Prediction is still wanted (None: prompts reset since)
         self._image = None  # the id of the session's image
-        self._objects: dict[str, str] = {}  # each segment's object in the session
-        self._added = None  # the segment whose object the event in flight adds
+        self._image_event = None  # the id of the Image event that adds it
+        self._objects: dict[tuple, str] = {}  # each segment's object in the session, by segmentation ID and segment
+        self._added: tuple | None = None  # the segment whose object the event in flight adds
         self._app = None
         self._keys: tuple[str, str | None] | None = None
         self._dir = Path(tempfile.mkdtemp(prefix="konfai-interactive-"))
@@ -177,7 +178,7 @@ class InteractiveSegmentation(QWidget):
         self._said_hash: dict[str, str] = {}  # each object's shown output, as the session last said it: its hash
         self._segment = None  # the current object's segment ID
         self._sent = None  # what the last request was made of: one click fires several events
-        self._target: tuple = ()  # the volume, segmentation and segment the request in progress answers into
+        self._target: tuple = ()  # the segmentation ID and segment the request in progress answers into
 
     # ---- app and worker ---------------------------------------------------------------------------------------
 
@@ -270,6 +271,9 @@ class InteractiveSegmentation(QWidget):
                 continue
             shown = self._revise(message)
             cause = message.get("refused") if "refused" in message else message.get("data", {}).get("cause")
+            if "refused" in message and cause == self._image_event:  # the image not taken: sent at the next prompt
+                self._volume = self._image = None
+                self._show_error(f"The image could not be sent to the segmentation session. {message['reason']}")
             answer = message.get("type") == "Prediction" or "refused" in message
             if not answer or cause != self._inflight:
                 continue  # an event the session took, or an answer to an Image event
@@ -315,6 +319,9 @@ class InteractiveSegmentation(QWidget):
                     (self._dir / "session" / entry["data"]["path"]).unlink(missing_ok=True)
             if data["revision"] == self._revision:
                 return True
+            if message["type"] == "Resync" and "error" in data:  # not asked again before the next prediction
+                self._show_error(f"Could not display the segmentation. {data['error']}")
+                return False
             self._send("Resync", "add", "/session", {"since": self._revision})
             return False
         touched, shown, revision = set(), True, data["revision"]
@@ -488,13 +495,16 @@ class InteractiveSegmentation(QWidget):
             if self._image is not None:  # the last image, and its objects, let go
                 self._send("Image", "remove", f"/images/{self._image}", {})
             self._image, self._objects, self._where = uuid7(), {}, {}
-            self._send("Image", "add", f"/images/{self._image}", {"uri": str(self._dir / "Volume.mha")})
+            uri = str(self._dir / "Volume.mha")
+            self._image_event = self._send("Image", "add", f"/images/{self._image}", {"uri": uri})["id"]
         _, previous_key = self._keys
         inputs = [{"image": self._image}, {"points": points.tolist(), "kinds": list(kinds)}]
         segmentation, segment = self._current_segment(volume_node)
-        known = self._objects.get(segment)
-        if known in self._where and self._where[known][1] is not segmentation:  # that ID in another segmentation
-            known = None  # an object of its own: its boxes are its segment's
+        key = (segmentation.GetID(), segment)  # a segment ID repeats across segmentations
+        known = self._objects.get(key)
+        if known is not None and self._where[known][1] is not segmentation:  # its node gone, the ID taken again
+            self._drop(known)
+            known = None
         if previous_key is not None:
             with segment_reference(volume_node, segmentation) as reference:
                 mask = slicer.util.arrayFromSegmentBinaryLabelmap(segmentation, segment, reference)
@@ -510,13 +520,13 @@ class InteractiveSegmentation(QWidget):
                 if known is not None:  # the session's boxes would count from its own mask: a new object, said whole
                     self._drop(known)
                     known = None
-        self._objects[segment] = known or uuid7()
-        self._where[self._objects[segment]] = (volume_node, segmentation, segment)
-        path = f"/images/{self._image}/objects/{self._objects[segment]}"
+        self._objects[key] = known or uuid7()
+        self._where[self._objects[key]] = (volume_node, segmentation, segment)
+        path = f"/images/{self._image}/objects/{self._objects[key]}"
         asked = self._send("Object", "update" if known else "add", path, {"inputs": inputs})
-        self._sent, self._target = sent, (volume_node, segmentation, segment)
+        self._sent, self._target = sent, key
         self._inflight = self._asked = asked["id"]
-        self._added = None if known else segment
+        self._added = None if known else key
         self.status.setText("Segmenting…")
 
     def _drop(self, name: str) -> None:
@@ -528,7 +538,7 @@ class InteractiveSegmentation(QWidget):
 
     def _remember(self, outputs: dict) -> None:
         """The hash the session says of the requested object's output: its segment hashes the same until edited."""
-        known = self._objects.get(self._target[2]) if self._target else None
+        known = self._objects.get(self._target)
         if known is None:
             return
         group = self._shown.get(known)
@@ -567,11 +577,11 @@ class InteractiveSegmentation(QWidget):
 
     def reset(self) -> None:
         self._clear_prompts()
-        known = self._objects.pop(self._segment, None) if self._segment is not None else None
+        segmentation = self.panel.ui.outputVolumeSelector.currentNode()
+        known = self._objects.pop((segmentation.GetID(), self._segment), None) if segmentation is not None else None
         if known is not None and self._ready:  # its history let go too: the next point starts it again
             del self._where[known]  # a prediction of it still running not pasted
             self._send("Object", "remove", f"/images/{self._image}/objects/{known}", {})
-        segmentation = self.panel.ui.outputVolumeSelector.currentNode()
         if self._segment is not None and segmentation is not None and segmentation.IsA("vtkMRMLSegmentationNode"):
             volume_node = self.panel.ui.inputVolumeSelector.currentNode()
             if volume_node is not None and segmentation.GetSegmentation().GetSegment(self._segment) is not None:
