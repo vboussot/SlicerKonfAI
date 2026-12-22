@@ -129,9 +129,9 @@ def install_package(package: str, display_name: str) -> bool:
     return True
 
 
-#: The konfai-apps the extension runs: presets (fideus-labs/KonfAI#310), evaluation from the transform (#311) and
-#: ensembles (#318), and the session protocol of the interactive mode (#371), first released in 1.9.1. It pins the
-#: konfai it was released with.
+#: The konfai-apps the extension runs: presets (fideus-labs/KonfAI#310), evaluation from the transform (#311),
+#: ensembles (#318), the session protocol of the interactive mode (#371) and the inspect command (#359), first
+#: released in 1.9.1. It pins the konfai it was released with.
 KONFAI_APPS_REQUIRED = "1.9.1"
 
 
