@@ -102,15 +102,20 @@ def _make_row(layout: QFormLayout, entry, node_types: list[str]):
     return label, selector
 
 
-def add_inputs_on_layout(layout: QFormLayout, inputs: dict) -> dict:
+def add_inputs_on_layout(layout: QFormLayout, inputs: dict, segments: tuple[str, ...] = ()) -> dict:
     """Fill a form layout with one input selector per DataEntry.
+
+    ``segments`` names the volume types a segmentation node may fill too, for a caller that writes it as a label map
+    of the app's label values (the QA panel: a result is evaluated as the scene holds it).
 
     Returns ``{key: (required, selector)}`` in ``inputs`` insertion order.
     """
     selectors = {}
     clear_form_layout(layout)
     for key, entry in inputs.items():
-        node_types = _INPUT_NODE_TYPES.get(volume_type_value(entry), ["vtkMRMLScalarVolumeNode"])
+        kind = volume_type_value(entry)
+        node_types = _INPUT_NODE_TYPES.get(kind, ["vtkMRMLScalarVolumeNode"])
+        node_types = node_types + (["vtkMRMLSegmentationNode"] if kind in segments else [])
         label, selector = _make_row(layout, entry, node_types)
         selector.noneEnabled = not entry.required
         layout.addRow(label, selector)
