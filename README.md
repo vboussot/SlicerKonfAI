@@ -25,7 +25,7 @@
 - **[SlicerKonfAI](https://github.com/vboussot/SlicerKonfAI)** (this repo): the generic Slicer interface and the `KonfAI` library the sister extensions build on.
 - **[SlicerImpactSynth](https://github.com/vboussot/SlicerImpactSynth)**: synthetic CT from MRI and CBCT with the [TotalSynth](https://arxiv.org/abs/2609.13838) models.
 - **[SlicerImpactReg](https://github.com/vboussot/SlicerImpactReg)**: multimodal registration with the IMPACT metric (elastix, ConvexAdam, FireANTs presets).
-- **Apps on Hugging Face**: [TotalSegmentator-KonfAI](https://huggingface.co/VBoussot/TotalSegmentator-KonfAI), [MRSegmentator-KonfAI](https://huggingface.co/VBoussot/MRSegmentator-KonfAI), [ImpactSeg](https://huggingface.co/VBoussot/ImpactSeg), [IMPACT-Seg](https://huggingface.co/HCedric/IMPACTSeg), [DentalSegmentator-KonfAI](https://huggingface.co/VBoussot/DentalSegmentator-KonfAI), [ImpactSynth](https://huggingface.co/VBoussot/ImpactSynth), [ImpactReg](https://huggingface.co/VBoussot/ImpactReg).
+- **Apps on Hugging Face**: [TotalSegmentator-KonfAI](https://huggingface.co/VBoussot/TotalSegmentator-KonfAI), [MRSegmentator-KonfAI](https://huggingface.co/VBoussot/MRSegmentator-KonfAI), [IMPACT-Seg](https://huggingface.co/HCedric/IMPACTSeg), [DentalSegmentator-KonfAI](https://huggingface.co/VBoussot/DentalSegmentator-KonfAI), [ImpactSynth](https://huggingface.co/VBoussot/ImpactSynth), [ImpactReg](https://huggingface.co/VBoussot/ImpactReg).
 
 ---
 
@@ -157,11 +157,11 @@ SlicerKonfAI uses it to name and describe the app (`display_name`, `short_descri
 3. The `konfai-apps` CLI is launched in a separate process:
 
    ```bash
-   konfai-apps infer <app>[#preset] [<app>#<other preset> ...] -i Volume.mha -o Output --ensemble_models CV_0.pt CV_1.pt \
+   konfai-apps infer <app>[#preset] [<app>#<other preset> ...] -i Volume.mha -o Output --ensemble-models CV_0.pt CV_1.pt \
        --tta 2 --mc 0 --gpu 0 [--patch-size 1 512 512] [--batch-size 16] [--set key=value] [-uncertainty] \
        [--host H --port P --token T]
    konfai-apps eval <app> -i Volume.mha --gt Reference.mha [--mask Mask.mha] -o Evaluation --gpu 0
-   konfai-apps uncertainty <app> -i Volume.mha [--uncertainty_file Uncertainty_with_fid.yml --gt Fixed.fcsv] \
+   konfai-apps uncertainty <app> -i Volume.mha [--uncertainty-file Uncertainty_with_fid.yml --gt Fixed.fcsv] \
        -o Uncertainty --gpu 0
    ```
 

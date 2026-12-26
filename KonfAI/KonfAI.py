@@ -155,7 +155,6 @@ class KonfAIWidget(ScriptedLoadableModuleWidget):
                 "VBoussot/ImpactSynth",
                 "VBoussot/MRSegmentator-KonfAI",
                 "VBoussot/TotalSegmentator-KonfAI",
-                "VBoussot/ImpactSeg",
                 "HCedric/IMPACTSeg",
                 "VBoussot/DentalSegmentator-KonfAI",
             ],

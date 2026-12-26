@@ -1081,7 +1081,7 @@ class KonfAIAppInferencePanel(KonfAIAppPanel):
             "Volume.mha",
             "-o",
             "Output",
-            *(["--ensemble_models", *checkpoints] if checkpoints else []),
+            *(["--ensemble-models", *checkpoints] if checkpoints else []),
             "--tta",
             str(self.ui.ttaSpinBox.value),
             "--mc",
