@@ -186,9 +186,11 @@ class KonfAICoreWidget(QWidget, VTKObservationMixin, ScriptedLoadableModuleLogic
             self.update_logs("[KonfAI] Studio is not running.", False)
             return
         try:
-            urllib.request.urlopen(
-                urllib.request.Request("http://127.0.0.1:8730/api/quit", method="POST"), timeout=3
+            # Studio refuses a quit without this header, which another site's page cannot send.
+            request = urllib.request.Request(
+                "http://127.0.0.1:8730/api/quit", headers={"X-KonfAI-Studio": "quit"}, method="POST"
             )
+            urllib.request.urlopen(request, timeout=3)
             self.update_logs("[KonfAI] Studio server stopped.", False)
         except Exception as exc:  # noqa: BLE001 - surfaced in the log, nothing else to do
             self.update_logs(f"[KonfAI] Could not stop Studio: {exc}", False)
