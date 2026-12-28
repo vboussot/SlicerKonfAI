@@ -531,7 +531,7 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
                     self._write_volume(mask_node, self._work_dir / "Mask.mha")
                 args += ["--mask", "Mask.mha"]
 
-            args += ["--evaluation_file", evaluation_key.evaluation_file]
+            args += ["--evaluation-file", evaluation_key.evaluation_file]
         self._drop_exported()
 
         # Select device backend from parameter node (GPU indices or CPU fallback)
@@ -590,7 +590,7 @@ class KonfAIAppQAPanel(KonfAIAppPanel):
         # The current tab's config, and its references in the manifest order: Reference_0, Reference_1...
         key = self._current_key(self._uncertainty_tabs, self._uncertainty_input_selectors)
         if key is not None:
-            args += ["--uncertainty_file", key.evaluation_file]
+            args += ["--uncertainty-file", key.evaluation_file]
             for name, (_required, selector) in self._uncertainty_input_selectors[key].items():
                 if selector.currentNode() is not None:
                     args += ["--gt", self._save_entry(name, self._volume(selector.currentNode()))]
